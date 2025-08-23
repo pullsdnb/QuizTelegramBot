@@ -2,6 +2,7 @@
 using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types.Enums;
+using Microsoft.Extensions.Configuration;
 
 namespace QuizTelegramBot
 {
@@ -11,7 +12,14 @@ namespace QuizTelegramBot
 
         static async Task Main(string[] args)
         {
-            var botClient = new TelegramBotClient("5725109342:AAHY34fV0-wW4JWG7CcuFzxWhu9QmIfYGVM");
+            var config = new ConfigurationBuilder()
+                .SetBasePath(AppContext.BaseDirectory)
+                .AddJsonFile("appsettings.json", optional: false)
+                .Build();
+
+            string botToken = config["BotToken"] ?? throw new Exception("BotToken not found in appsettings.json");
+
+            var botClient = new TelegramBotClient(botToken);
             var me = await botClient.GetMe();
             Console.WriteLine($"Bot {me.Username} is up and running.");
 

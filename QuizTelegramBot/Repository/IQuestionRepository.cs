@@ -1,6 +1,6 @@
-using System.Collections.Generic;
+using QuizTelegramBot.Models;
 
-namespace QuizTelegramBot
+namespace QuizTelegramBot.Repository
 {
     public interface IQuestionRepository
     {

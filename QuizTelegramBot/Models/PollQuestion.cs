@@ -1,4 +1,6 @@
-﻿namespace QuizTelegramBot
+﻿using QuizTelegramBot.Messages;
+
+namespace QuizTelegramBot.Models
 {
     internal class PollQuestion : Question
     {
@@ -13,6 +15,15 @@
         public bool IsCorrect(int userAnswer)
         {
             return userAnswer == CorrectOptionId;
+        }
+
+        public override List<IMessage> GetQuestionMessages()
+        {
+            return
+            [
+                new PollMessage(this),
+                new KeyboardMessage(Keyboard.QuizInProgress)
+            ];
         }
     }
 }

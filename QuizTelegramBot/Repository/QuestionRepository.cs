@@ -1,9 +1,8 @@
-using System.Collections.Generic;
-using System.Linq;
 using Microsoft.EntityFrameworkCore;
+using QuizTelegramBot.Entities;
 using QuizTelegramBot.Models;
 
-namespace QuizTelegramBot
+namespace QuizTelegramBot.Repository
 {
     public class QuestionRepository : IQuestionRepository
     {
@@ -25,7 +24,13 @@ namespace QuizTelegramBot
                 else if (q.Type == "Poll" && q.Options != null)
                 {
                     var options = q.Options.Select(o => o.OptionText).ToList();
-                    return new PollQuestion(q.Text, options, q.CorrectOptionId ?? 0);
+                    var correctOptionId = 0;
+                    foreach (var option in q.Options)
+                    {
+                        correctOptionId++;
+                        if (option.Id == q.CorrectOptionId) break;
+                    }
+                    return new PollQuestion(q.Text, options, correctOptionId);
                 }
                 return null;
             }).Where(q => q != null).ToList()!;
@@ -42,7 +47,17 @@ namespace QuizTelegramBot
                 if (q.Type == "Text")
                     return new TextQuestion(q.Text, q.CorrectAnswer ?? "");
                 else if (q.Type == "Poll" && q.Options != null)
-                    return new PollQuestion(q.Text, q.Options.Select(o => o.OptionText).ToList(), q.CorrectOptionId ?? 0);
+                {
+                    var options = q.Options.Select(o => o.OptionText).ToList();
+                    var correctOptionId = 0;
+                    foreach (var option in q.Options)
+                    {
+                        correctOptionId++;
+                        if (option.Id == q.CorrectOptionId) break;
+                    }
+
+                    return new PollQuestion(q.Text, options, correctOptionId);
+                }                    
                 return null;
             }).Where(q => q != null).ToList()!;
         }

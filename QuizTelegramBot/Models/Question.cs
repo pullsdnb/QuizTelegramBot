@@ -1,4 +1,6 @@
-﻿namespace QuizTelegramBot
+﻿using QuizTelegramBot.Messages;
+
+namespace QuizTelegramBot.Models
 {
     public abstract class Question
     {
@@ -7,5 +9,7 @@
         {
             QuestionText = questionText;
         }
+
+        public abstract List<IMessage> GetQuestionMessages();
     }
 }

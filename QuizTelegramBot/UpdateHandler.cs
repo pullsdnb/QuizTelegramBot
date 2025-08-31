@@ -1,4 +1,8 @@
-﻿using System.Collections.Concurrent;
+﻿using QuizTelegramBot.Entities;
+using QuizTelegramBot.Messages;
+using QuizTelegramBot.Models;
+using QuizTelegramBot.Repository;
+using Microsoft.EntityFrameworkCore;
 using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
@@ -8,23 +12,18 @@ namespace QuizTelegramBot
 {
     internal class UpdateHandler : IUpdateHandler
     {
+        public TelegramBotClient BotClient { get; }
+        private readonly IQuizRepository _quizRepository;
         private readonly IQuestionRepository _questionRepository;
-        private List<Question> _testQuestions = new();
-        static ConcurrentDictionary<long, UserData> botUsers = new();
+        private readonly QuizDbContext _dbContext;
 
-        public UpdateHandler(TelegramBotClient botClient)
+        public UpdateHandler(TelegramBotClient botClient, IQuizRepository quizRepository, IQuestionRepository questionRepository)
         {
             BotClient = botClient;
-            _questionRepository = new QuestionRepository(Program.DbContext);
-            LoadQuestionsFromRepository();
+            _quizRepository = quizRepository;
+            _questionRepository = questionRepository;
+            _dbContext = Program.DbContext;
         }
-
-        private void LoadQuestionsFromRepository()
-        {
-            _testQuestions = _questionRepository.GetAllQuestions();
-        }
-
-        public TelegramBotClient BotClient { get; }
 
         public Task HandleErrorAsync(ITelegramBotClient botClient, Exception exception, HandleErrorSource source, CancellationToken cancellationToken)
         {
@@ -34,314 +33,195 @@ namespace QuizTelegramBot
 
         public async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
         {
-            var user = GetUserFromUpdate(update);
+            var user = await GetUserFromUpdateAsync(update);
             if (user is null)
                 return;
 
-            // Quiz selection command
-            if (update.Type == UpdateType.Message && update.Message?.Text?.Trim().Equals("/select-quiz", StringComparison.OrdinalIgnoreCase) == true)
+            List<IMessage> messages = [];
+
+            switch (update.Type)
             {
-                var quizzes = Program.DbContext.Quizzes.ToList();
-                var quizList = string.Join("\n", quizzes.Select(q => $"{q.Id}: {q.Title}"));
-                await botClient.SendMessage(
-                    chatId: user.ChatId,
-                    text: $"Available quizzes:\n{quizList}\nSend /choose-quiz <id> to select.",
-                    cancellationToken: cancellationToken
-                );
-                return;
+                case UpdateType.CallbackQuery:
+                    messages = HandleCallbackQuery(update.CallbackQuery, user);
+                    break;
+                case UpdateType.Message:
+                    if (update.Message is not null)
+                        messages = await HandleMessageAsync(update.Message, user);
+                    break;
+                case UpdateType.PollAnswer:
+                    if (update.PollAnswer is not null)
+                        messages = HandlePollAnswer(update.PollAnswer, user);
+                    break;
             }
 
-            // Quiz choosing command
-            if (update.Type == UpdateType.Message && update.Message?.Text?.StartsWith("/choose-quiz") == true)
+            foreach (var message in messages)
+                await message.Send(botClient, user);
+        }
+
+        private List<IMessage> HandleCallbackQuery(CallbackQuery callbackQuery, UserData user)
+        {
+            var message = callbackQuery.Data;
+            message = message.Trim();
+
+            if (user.CurrentCommand is not null)
+                return MessageHandler.HandleActiveCommand(user);
+
+            return MessageHandler.HandleNewCommand(user, message);
+        }
+
+        private async Task<List<IMessage>> HandleMessageAsync(Message message, UserData user)
+        {
+            var textMessage = message.Text;
+            if (textMessage is not null)
             {
-                var parts = update.Message.Text.Split(' ');
-                if (parts.Length == 2 && int.TryParse(parts[1], out int quizId))
+                if (user.InTestMode && user.CurrentQuestion is TextQuestion textQuestion)
                 {
-                    var quiz = Program.DbContext.Quizzes.Find(quizId);
-                    if (quiz != null)
-                    {
-                        user.SelectedQuizId = quizId;
-                        await botClient.SendMessage(
-                            chatId: user.ChatId,
-                            text: $"Quiz '{quiz.Title}' selected. Send /start-test to begin.",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(
-                            chatId: user.ChatId,
-                            text: "Quiz not found.",
-                            cancellationToken: cancellationToken
-                        );
-                    }
+                    return await HandleTextAnswer(message, user);
+                }
+
+                if (user.CurrentCommand is not null)
+                    return MessageHandler.HandleActiveCommand(user);
+
+                return MessageHandler.HandleNewCommand(user, textMessage);
+            }
+            return new List<IMessage>
+            {
+                new TextMessage("Нераспознанная команда"),
+                new KeyboardMessage(Keyboard.MainMenu)
+            };
+        }
+
+        private async Task<List<IMessage>> HandleTextAnswer(Message message, UserData user)
+        {
+            var textMessage = message.Text;
+            if (textMessage is null || user.CurrentQuestion is not TextQuestion textQuestion)
+                return HandleUnknownQuestion();
+
+            var messages = new List<IMessage>();
+
+            if (user.CurrentQuestionIndex == 0)
+            {
+                user.CorrectAnswersCount = 0;
+            }
+            if (textQuestion.IsCorrect(textMessage))
+            {
+                user.CorrectAnswersCount++;
+                messages.Add(new TextMessage("Правильно!"));
+            }
+            else
+            { 
+                messages.Add(new TextMessage($"Неправильно! Правильный ответ: {textQuestion.Answer}"));
+            }
+
+            user.CurrentQuestionIndex++;
+            if (user.CurrentQuestionIndex < user.CurrentQuiz.Questions.Count)
+            {
+                messages.AddRange(user.CurrentQuestion.GetQuestionMessages());
+            }
+            else
+            {
+                messages.AddRange(MessageHandler.HandleQuizCompletion(user));                
+            }
+            return messages;
+        }
+
+        private List<IMessage> HandlePollAnswer(PollAnswer pollAnswer, UserData user)
+        {
+            var pollId = pollAnswer.PollId;
+            if (user.CurrentQuestion is PollQuestion pollQuestion)
+            {
+                var messages = new List<IMessage>();
+
+                if (user.CurrentQuestionIndex == 0)
+                {
+                    user.CorrectAnswersCount = 0;
+                }
+
+                int selected = pollAnswer.OptionIds[0];
+                if (pollQuestion.IsCorrect(selected))
+                {
+                    user.CorrectAnswersCount++;
+                    messages.Add(new TextMessage("Правильно!"));
                 }
                 else
                 {
-                    await botClient.SendMessage(
-                        chatId: user.ChatId,
-                        text: "Invalid command. Usage: /choose-quiz <id>",
-                        cancellationToken: cancellationToken
-                    );
+                    messages.Add(new TextMessage($"Неправильно! Правильный ответ: {pollQuestion.Options[pollQuestion.CorrectOptionId]}"));
                 }
-                return;
-            }
 
-            // When starting test, load questions for selected quiz
-            if (update.Type == UpdateType.Message && update.Message?.Text?.Trim().Equals("/start-test", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                if (user.SelectedQuizId == null)
+                user.CurrentQuestionIndex++;
+                if (user.CurrentQuestionIndex < user.CurrentQuiz.Questions.Count)
                 {
-                    await botClient.SendMessage(
-                        chatId: user.ChatId,
-                        text: "Please select a quiz first using /select-quiz.",
-                        cancellationToken: cancellationToken
-                    );
-                    return;
-                }
-                _testQuestions = _questionRepository.GetQuestionsForQuiz(user.SelectedQuizId.Value);
-                user.CurrentQuestionIndex = 0;
-                user.InTestMode = true;
-                await SendNextTestQuestion(botClient, user.ChatId, 0, cancellationToken);
-                return;
-            }
-
-            if (update.Type == UpdateType.PollAnswer && update.PollAnswer != null)
-            {
-                var pollId = update.PollAnswer.PollId;
-                if (_testQuestions[user.CurrentQuestionIndex] is PollQuestion pollQuestion)
-                {
-                    int selected = update.PollAnswer.OptionIds[0];
-                    if (pollQuestion.IsCorrect(selected))
-                    {
-                        user.CurrentQuestionIndex++;
-                        if (user.CurrentQuestionIndex < _testQuestions.Count)
-                        {
-                            await SendNextTestQuestion(botClient, user.ChatId, user.CurrentQuestionIndex, cancellationToken);
-                        }
-                        else
-                        {
-                            user.CurrentQuestionIndex = 0;
-                            user.InTestMode = false;
-                            await botClient.SendMessage(
-                                chatId: user.ChatId,
-                                text: "Congratulations! You finished the test.",
-                                cancellationToken: cancellationToken
-                            );
-                        }
-                    }
+                    if (user.CurrentQuestion != null)
+                        messages.AddRange(user.CurrentQuestion.GetQuestionMessages());
                     else
-                    {
-                        await botClient.SendMessage(
-                            chatId: user.ChatId,
-                            text: "Incorrect, try again!",
-                            cancellationToken: cancellationToken
-                        );
-                        await SendNextTestQuestion(botClient, user.ChatId, user.CurrentQuestionIndex, cancellationToken, resendPoll: true);
-                    }
+                        messages.AddRange(HandleUnknownQuestion());
                 }
-                return;
+                else messages.AddRange(MessageHandler.HandleQuizCompletion(user));
+                return messages;
             }
-
-            if (update.Type == UpdateType.Message && update.Message != null && update.Message.Text is not null)
-            {
-                var text = update.Message.Text;
-                if (text.Trim().Equals("/cancel-test", StringComparison.OrdinalIgnoreCase))
-                {
-                    user.CurrentQuestionIndex = 0;
-                    user.InTestMode = false;
-                    await botClient.SendMessage(
-                        chatId: user.ChatId,
-                        text: "Test cancelled.",
-                        cancellationToken: cancellationToken
-                    );
-                    return;
-                }
-                if (text.Trim().Equals("/skip-question", StringComparison.OrdinalIgnoreCase))
-                {
-                    user.CurrentQuestionIndex++;
-                    await botClient.SendMessage(
-                        chatId: user.ChatId,
-                        text: "Question skipped.",
-                        cancellationToken: cancellationToken
-                    );
-                    await SendNextTestQuestion(botClient, user.ChatId, user.CurrentQuestionIndex, cancellationToken);
-                    return;
-                }
-                if (text.Trim().Equals("/start-test", StringComparison.OrdinalIgnoreCase))
-                {
-                    user.CurrentQuestionIndex = 0;
-                    user.InTestMode = true;
-                    await SendNextTestQuestion(botClient, user.ChatId, 0, cancellationToken);
-                    return;
-                }
-                if (user.InTestMode)
-                {
-                    if (_testQuestions[user.CurrentQuestionIndex] is TextQuestion textQuestion)
-                    {
-                        if (textQuestion.IsCorrect(text))
-                        {
-                            user.CurrentQuestionIndex++;
-                            if (user.CurrentQuestionIndex < _testQuestions.Count)
-                            {
-                                await botClient.SendMessage(
-                                    chatId: user.ChatId,
-                                    text: "Correct!",
-                                    cancellationToken: cancellationToken
-                                );
-                                await SendNextTestQuestion(botClient, user.ChatId, user.CurrentQuestionIndex, cancellationToken);
-                            }
-                            else
-                            {
-                                user.CurrentQuestionIndex = 0;
-                                user.InTestMode = false;
-                                await botClient.SendMessage(
-                                    chatId: user.ChatId,
-                                    text: "Congratulations! You finished the test.",
-                                    cancellationToken: cancellationToken
-                                );
-                            }
-                        }
-                        else
-                        {
-                            await botClient.SendMessage(
-                                chatId: user.ChatId,
-                                text: "Incorrect, try again!",
-                                cancellationToken: cancellationToken
-                            );
-                        }
-                        return;
-                    }
-                }
-            }
-
-            if (update.Type == UpdateType.CallbackQuery && update.CallbackQuery?.Data != null)
-            {
-                var data = update.CallbackQuery.Data;
-                if (data.StartsWith("choosequiz_"))
-                {
-                    if (int.TryParse(data["choosequiz_".Length..], out int quizId))
-                    {
-                        var quiz = Program.DbContext.Quizzes.Find(quizId);
-                        if (quiz != null)
-                        {
-                            user.SelectedQuizId = quizId;
-                            await BotClient.SendMessage(
-                                chatId: user.ChatId,
-                                text: $"Quiz '{quiz.Title}' selected. Send /start-test to begin.",
-                                cancellationToken: cancellationToken
-                            );
-                        }
-                    }
-                    return;
-                }
-                if (data.StartsWith("quizpage_"))
-                {
-                    if (int.TryParse(data["quizpage_".Length..], out int page))
-                    {
-                        user.QuizPage = page;
-                        await SendQuizPage(user.ChatId, page, cancellationToken);
-                    }
-                    return;
-                }
-            }
+            return HandleUnknownQuestion();
         }
 
-        private async Task SendNextTestQuestion(ITelegramBotClient botClient, long chatId, int qIndex, CancellationToken cancellationToken, bool resendPoll = false)
+        private List<IMessage> HandleUnknownQuestion()
         {
-            var question = _testQuestions[qIndex];
-            if (question is TextQuestion textQuestion)
-            {
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: $"Question: {textQuestion.QuestionText}",
-                    cancellationToken: cancellationToken
-                );
-            }
-            else if (question is PollQuestion pollQuestion)
-            {
-                var pollOptions = new List<InputPollOption>();
-                foreach (var option in pollQuestion.Options)
-                    pollOptions.Add(new InputPollOption(option));
-                if (botClient is TelegramBotClient concreteClient)
-                {
-                    var pollMsg = await concreteClient.SendPoll(
-                        chatId: chatId,
-                        question: pollQuestion.QuestionText,
-                        options: pollOptions,
-                        type: PollType.Quiz,
-                        correctOptionId: pollQuestion.CorrectOptionId,
-                        isAnonymous: false,
-                        cancellationToken: cancellationToken
-                    );
-                }
-            }
+            return new List<IMessage> {
+                new TextMessage("Вопрос не найден!"),
+                new KeyboardMessage(Keyboard.MainMenu)
+            };
         }
 
-        private async Task SendQuizPage(long chatId, int page, CancellationToken cancellationToken)
+        private async Task<UserData?> GetUserFromUpdateAsync(Update update)
         {
-            const int pageSize = 4;
-            var quizzes = Program.DbContext.Quizzes.ToList();
-            int totalPages = (int)Math.Ceiling(quizzes.Count / (double)pageSize);
-            page = Math.Max(0, Math.Min(page, totalPages - 1));
-            var pageQuizzes = quizzes.Skip(page * pageSize).Take(pageSize).ToList();
+            long chatId = 0;
+            string userName = "noname";
+            string firstName = "";
+            string lastName = "";
 
-            var buttons = pageQuizzes
-                .Select(q => new Telegram.Bot.Types.ReplyMarkups.InlineKeyboardButton(q.Title) { CallbackData = $"choosequiz_{q.Id}" })
-                .ToList();
-
-            var navButtons = new List<Telegram.Bot.Types.ReplyMarkups.InlineKeyboardButton>();
-            if (page > 0)
-                navButtons.Add(new Telegram.Bot.Types.ReplyMarkups.InlineKeyboardButton("Prev page") { CallbackData = $"quizpage_{page - 1}" });
-            if (page < totalPages - 1)
-                navButtons.Add(new Telegram.Bot.Types.ReplyMarkups.InlineKeyboardButton("Next page") { CallbackData = $"quizpage_{page + 1}" });
-
-            var keyboard = new Telegram.Bot.Types.ReplyMarkups.InlineKeyboardMarkup(
-                buttons.Select(b => new[] { b }).Concat(navButtons.Count > 0 ? new[] { navButtons.ToArray() } : Array.Empty<Telegram.Bot.Types.ReplyMarkups.InlineKeyboardButton[]>())
-            );
-
-            await BotClient.SendMessage(
-                chatId: chatId,
-                text: $"Select a quiz (page {page + 1}/{totalPages}):",
-                replyMarkup: keyboard,
-                cancellationToken: cancellationToken
-            );
-        }
-
-        private UserData? GetUserFromUpdate(Update update)
-        {
             switch (update.Type)
             {
                 case UpdateType.CallbackQuery when update.CallbackQuery?.Message != null:
-                {
-                    var chatId = update.CallbackQuery.Message.Chat.Id;
-                    var userName = update.CallbackQuery.Message.Chat.Username ?? "noname";
-                    var firstName = update.CallbackQuery.Message.Chat.FirstName;
-                    var lastName = update.CallbackQuery.Message.Chat.LastName;
-
-                    return botUsers.GetOrAdd(chatId, id => new UserData(chatId, userName, firstName, lastName));
-                }
+                    chatId = update.CallbackQuery.Message.Chat.Id;
+                    userName = update.CallbackQuery.Message.Chat.Username ?? "noname";
+                    firstName = update.CallbackQuery.Message.Chat.FirstName;
+                    lastName = update.CallbackQuery.Message.Chat.LastName;
+                    break;
                 case UpdateType.Message when update.Message != null:
-                {
-                    var chatId = update.Message.Chat.Id;
-                    var userName = update.Message.Chat.Username ?? "noname";
-                    var firstName = update.Message.Chat.FirstName;
-                    var lastName = update.Message.Chat.LastName;
-
-                    return botUsers.GetOrAdd(chatId, id => new UserData(chatId, userName, firstName, lastName));
-                }
+                    chatId = update.Message.Chat.Id;
+                    userName = update.Message.Chat.Username ?? "noname";
+                    firstName = update.Message.Chat.FirstName;
+                    lastName = update.Message.Chat.LastName;
+                    break;
                 case UpdateType.PollAnswer when update.PollAnswer != null:
-                {
-                    var chatId = update.PollAnswer.User.Id;
-                    var userName = update.PollAnswer.User.Username ?? "noname";
-                    var firstName = update.PollAnswer.User.FirstName;
-                    var lastName = update.PollAnswer.User.LastName;
-
-                    return botUsers.GetOrAdd(chatId, id => new UserData(chatId, userName, firstName, lastName));                        
-                }
+                    chatId = update.PollAnswer.User.Id;
+                    userName = update.PollAnswer.User.Username ?? "noname";
+                    firstName = update.PollAnswer.User.FirstName;
+                    lastName = update.PollAnswer.User.LastName;
+                    break;
                 default:
                     return null;
             }
+
+            var user = await _dbContext.Users
+                .Include(u => u.Statistics)
+                .ThenInclude(s => s.Attempts)
+                .FirstOrDefaultAsync(u => u.ChatId == chatId);
+
+            if (user == null)
+            {
+                user = new UserData(chatId, userName, firstName, lastName);
+                user.Statistics.UserData = user;
+                _dbContext.Users.Add(user);
+                await _dbContext.SaveChangesAsync();
+            }
+            else
+            {
+                bool updated = false;
+                if (user.UserName != userName) { user.UserName = userName; updated = true; }
+                if (user.FirstName != firstName) { user.FirstName = firstName; updated = true; }
+                if (user.LastName != lastName) { user.LastName = lastName; updated = true; }
+                if (updated) await _dbContext.SaveChangesAsync();
+            }
+            return user;
         }
     }
 }

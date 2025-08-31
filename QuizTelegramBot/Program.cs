@@ -1,12 +1,11 @@
-﻿using System;
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Telegram.Bot;
 using Telegram.Bot.Polling;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
-using QuizTelegramBot.Models;
+using QuizTelegramBot.Entities;
+using QuizTelegramBot.Repository;
 
 namespace QuizTelegramBot
 {
@@ -14,6 +13,8 @@ namespace QuizTelegramBot
     {
         public static ConcurrentDictionary<long, UserData> botUsers = new();
         public static QuizDbContext DbContext;
+        public static IQuizRepository QuizRepository;
+        public static IQuestionRepository QuestionRepository;
 
         static async Task Main(string[] args)
         {
@@ -30,16 +31,19 @@ namespace QuizTelegramBot
             DbContext = new QuizDbContext(optionsBuilder.Options);
             DbContext.Database.EnsureCreated();
 
+            QuizRepository = new QuizRepository(DbContext);
+            QuestionRepository = new QuestionRepository(DbContext);
+
             var botClient = new TelegramBotClient(botToken);
             var me = await botClient.GetMe();
             Console.WriteLine($"Bot {me.Username} is up and running.");
 
-            var handler = new UpdateHandler(botClient);
+            var handler = new UpdateHandler(botClient, QuizRepository, QuestionRepository);
             using var cts = new CancellationTokenSource();
             botClient.StartReceiving(
                 handler.HandleUpdateAsync,
                 handler.HandleErrorAsync,
-                new ReceiverOptions { AllowedUpdates = [UpdateType.Message, UpdateType.PollAnswer] },
+                new ReceiverOptions { AllowedUpdates = [UpdateType.Message, UpdateType.PollAnswer, UpdateType.CallbackQuery] },
                 cancellationToken: cts.Token
             );
 
